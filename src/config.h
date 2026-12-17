@@ -17,8 +17,7 @@ struct Config {
     uint32_t chineseColor = 0xFFFFFF00u;    // 中
     uint32_t englishColor = 0xFF55FEFFu;    // a
     uint32_t upperCaseColor = 0xFF21FF09u;  // A
-    // v0.2.0 I-beam-following overlay options
-    bool overlayEnabled = true;              // show state overlay while cursor is I-beam
+    // I-beam-following overlay options
     float overlayOffsetX = 48.0f;            // DIPs, overlay center relative to cursor center
     float overlayOffsetY = 0.0f;             // DIPs, positive = down
 };

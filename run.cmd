@@ -3,8 +3,8 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "APPNAME=InputStatus"
-set "RUNDIR=%LOCALAPPDATA%\InputStatus-v0.2.0"
-if not defined LOCALAPPDATA set "RUNDIR=%TEMP%\InputStatus-v0.2.0"
+set "RUNDIR=%LOCALAPPDATA%\InputStatus-v0.2.1"
+if not defined LOCALAPPDATA set "RUNDIR=%TEMP%\InputStatus-v0.2.1"
 if not exist "%RUNDIR%" mkdir "%RUNDIR%"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\build.ps1" -Root "%ROOT%" -OutDir "%RUNDIR%"
 if errorlevel 1 (

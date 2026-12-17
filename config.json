@@ -11,7 +11,6 @@
   "chineseColor": "#FFFFFF00",
   "englishColor": "#FF00FFFF",
   "upperCaseColor": "#FF00FF00",
-  "overlayEnabled": true,
   "overlayOffsetX": 40,
   "overlayOffsetY": 0
 }

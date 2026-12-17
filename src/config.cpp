@@ -293,18 +293,6 @@ bool LoadConfig(Config& cfg) {
             else LogLine(L"config: bad color for %ls", key);
         }
     };
-    auto applyBool = [&](const wchar_t* key, bool& dst) {
-        if (const RawEntry* e = FindEntry(entries, key)) {
-            std::wstring v = e->raw;
-            size_t a = 0, b = v.size();
-            while (a < b && (v[a] == L' ' || v[a] == L'\t' || v[a] == L'\r' || v[a] == L'\n')) ++a;
-            while (b > a && (v[b - 1] == L' ' || v[b - 1] == L'\t' || v[b - 1] == L'\r' || v[b - 1] == L'\n')) --b;
-            v = v.substr(a, b - a);
-            if (v == L"true" || v == L"1") dst = true;
-            else if (v == L"false" || v == L"0") dst = false;
-            else LogLine(L"config: bad bool for %ls", key);
-        }
-    };
 
     applyInt(L"width", cfg.width, 0, 2000);
     applyInt(L"height", cfg.height, 0, 2000);
@@ -318,7 +306,6 @@ bool LoadConfig(Config& cfg) {
     applyColor(L"chineseColor", cfg.chineseColor);
     applyColor(L"englishColor", cfg.englishColor);
     applyColor(L"upperCaseColor", cfg.upperCaseColor);
-    applyBool(L"overlayEnabled", cfg.overlayEnabled);
     applyFloat(L"overlayOffsetX", cfg.overlayOffsetX, -2000.0f, 2000.0f);
     applyFloat(L"overlayOffsetY", cfg.overlayOffsetY, -2000.0f, 2000.0f);
     LogLine(L"config: width=%d height=%d paddingX=%.2f paddingY=%.2f radius=%.2f fontSize=%.2f font=%ls bg=%08X zh=%08X en=%08X caps=%08X shiftThresholdMs=%d",
@@ -326,8 +313,7 @@ bool LoadConfig(Config& cfg) {
             cfg.cornerRadius, cfg.fontSize, cfg.fontFace.c_str(),
             cfg.backgroundColor, cfg.chineseColor, cfg.englishColor, cfg.upperCaseColor,
             cfg.shiftThresholdMs);
-    LogLine(L"config: overlay=%d offsetCenter=%.1f,%.1f",
-            cfg.overlayEnabled ? 1 : 0, cfg.overlayOffsetX, cfg.overlayOffsetY);
+    LogLine(L"config: offsetCenter=%.1f,%.1f", cfg.overlayOffsetX, cfg.overlayOffsetY);
     return true;
 }
 
@@ -365,10 +351,6 @@ static std::wstring FormatColor(uint32_t c) {
     return b;
 }
 
-static std::wstring FormatBool(bool v) {
-    return v ? L"true" : L"false";
-}
-
 static void Upsert(std::vector<RawEntry>& entries, const wchar_t* key, const std::wstring& raw) {
     for (auto& e : entries) {
         if (e.key == key) { e.raw = raw; return; }
@@ -390,7 +372,6 @@ bool SaveConfig(const Config& cfg) {
     Upsert(entries, L"chineseColor", FormatColor(cfg.chineseColor));
     Upsert(entries, L"englishColor", FormatColor(cfg.englishColor));
     Upsert(entries, L"upperCaseColor", FormatColor(cfg.upperCaseColor));
-    Upsert(entries, L"overlayEnabled", FormatBool(cfg.overlayEnabled));
     Upsert(entries, L"overlayOffsetX", FormatFloat(cfg.overlayOffsetX));
     Upsert(entries, L"overlayOffsetY", FormatFloat(cfg.overlayOffsetY));
 

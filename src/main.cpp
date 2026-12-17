@@ -15,11 +15,11 @@
 #include "log.h"
 #include "render.h"
 
-#define INPUTSTATUS_VERSION L"0.2.0"
+#define INPUTSTATUS_VERSION L"0.2.1"
 
 static const wchar_t* kHostClass = L"InputStatusHost";
 static const wchar_t* kOverlayClass = L"InputStatusOverlay";
-static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.0_SingleInstance";
+static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.1_SingleInstance";
 static const int kAppIconId = 101;
 
 static const UINT WM_APP_TRAY = WM_APP + 20;
@@ -28,9 +28,25 @@ static const UINT_PTR kCapsTimerId = 1;
 static const UINT_PTR kShiftTimerId = 2;
 static const UINT_PTR kCursorTimerId = 3;
 
-static const int kCmdToggleOverlay = 1005;
+static const int kCmdOverlayDurationBase = 1100;
 static const int kCmdReload = 1010;
 static const int kCmdExit = 1011;
+
+struct OverlayDurationChoice {
+    const wchar_t* label;
+    int ms;
+};
+
+static const OverlayDurationChoice kOverlayDurations[] = {
+    { L"常驻", 0 },
+    { L"0.5秒", 500 },
+    { L"1秒", 1000 },
+    { L"2秒", 2000 },
+    { L"3秒", 3000 },
+};
+static const int kOverlayDurationCount = (int)(sizeof(kOverlayDurations) / sizeof(kOverlayDurations[0]));
+static const wchar_t* kOverlaySettingsRegPath = L"Software\\InputStatus";
+static const wchar_t* kOverlayDurationRegValue = L"OverlayDurationMs";
 
 static HINSTANCE g_hInst = nullptr;
 static HWND g_host = nullptr;
@@ -52,6 +68,10 @@ static GlyphKind g_renderGlyph = GlyphKind::None;
 static float g_renderScale = 0.0f;
 static int g_winX = 0, g_winY = 0, g_winW = 0, g_winH = 0;
 static UINT g_msgTaskbarCreated = 0;
+static int g_overlayDurationMs = 0;          // 0 = permanent, otherwise milliseconds
+static ULONGLONG g_overlayDeadlineTick = 0;  // timed display deadline (GetTickCount64)
+static GlyphKind g_prevGlyph = GlyphKind::None;
+static bool g_prevIBeam = false;
 
 static void UpdateOverlay(bool force);
 
@@ -72,6 +92,40 @@ static void LogIntegrityLevel() {
         }
     }
     CloseHandle(token);
+}
+
+static bool IsValidOverlayDuration(int ms) {
+    for (int i = 0; i < kOverlayDurationCount; ++i) {
+        if (kOverlayDurations[i].ms == ms) return true;
+    }
+    return false;
+}
+
+static int LoadOverlayDurationMs() {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    LONG r = RegGetValueW(HKEY_CURRENT_USER, kOverlaySettingsRegPath, kOverlayDurationRegValue,
+                          RRF_RT_REG_DWORD, nullptr, &value, &size);
+    if (r == ERROR_SUCCESS && IsValidOverlayDuration((int)value)) return (int)value;
+    return 0;
+}
+
+static void SaveOverlayDurationMs(int ms) {
+    HKEY key = nullptr;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, kOverlaySettingsRegPath, 0, nullptr, 0,
+                             KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (r != ERROR_SUCCESS) {
+        LogLine(L"overlay duration: RegCreateKeyExW failed err=%ld", (long)r);
+        return;
+    }
+    DWORD v = (DWORD)ms;
+    r = RegSetValueExW(key, kOverlayDurationRegValue, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) {
+        LogLine(L"overlay duration: RegSetValueExW failed err=%ld", (long)r);
+    } else {
+        LogLine(L"overlay duration saved: %d ms", ms);
+    }
 }
 
 static void ClampWindowToMonitor(HMONITOR mon, int& x, int& y, int w, int h) {
@@ -148,7 +202,25 @@ static void UpdateOverlay(bool force) {
     POINT pt{};
     bool isIBeam = false;
     bool cursorOk = QueryCursorState(pt, isIBeam);
-    bool show = g_cfg.overlayEnabled && want != GlyphKind::None && cursorOk && isIBeam;
+    bool baseVisible = want != GlyphKind::None && cursorOk && isIBeam;
+    bool trigger = baseVisible && (force || want != g_prevGlyph || (isIBeam && !g_prevIBeam));
+    if (trigger) {
+        if (g_overlayDurationMs > 0) {
+            g_overlayDeadlineTick = GetTickCount64() + (ULONGLONG)g_overlayDurationMs;
+            LogLine(L"overlay trigger duration=%d ms", g_overlayDurationMs);
+        } else {
+            g_overlayDeadlineTick = 0;
+        }
+    }
+    bool show;
+    if (g_overlayDurationMs <= 0) {
+        show = baseVisible;
+    } else {
+        show = baseVisible && g_overlayDeadlineTick != 0 &&
+               GetTickCount64() < g_overlayDeadlineTick;
+    }
+    g_prevGlyph = want;
+    g_prevIBeam = isIBeam;
     if (!show) {
         // Force a re-render on the next show if the configuration changed
         // while the overlay was hidden (e.g. colours/font updated on reload).
@@ -346,8 +418,13 @@ static void ReloadConfigAndApply() {
 
 static void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | (g_cfg.overlayEnabled ? MF_CHECKED : 0),
-                kCmdToggleOverlay, L"常驻悬浮窗");
+    HMENU durationMenu = CreatePopupMenu();
+    for (int i = 0; i < kOverlayDurationCount; ++i) {
+        UINT flags = MF_STRING;
+        if (g_overlayDurationMs == kOverlayDurations[i].ms) flags |= MF_CHECKED;
+        AppendMenuW(durationMenu, flags, kCmdOverlayDurationBase + i, kOverlayDurations[i].label);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)durationMenu, L"悬浮窗持续时间");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdReload, L"重新加载配置");
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
@@ -358,13 +435,15 @@ static void ShowTrayMenu() {
                              pt.x, pt.y, 0, g_host, nullptr);
     PostMessageW(g_host, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    int durationIndex = cmd - kCmdOverlayDurationBase;
+    if (durationIndex >= 0 && durationIndex < kOverlayDurationCount) {
+        g_overlayDurationMs = kOverlayDurations[durationIndex].ms;
+        LogLine(L"overlay duration=%d ms", g_overlayDurationMs);
+        SaveOverlayDurationMs(g_overlayDurationMs);
+        UpdateOverlay(true);
+        return;
+    }
     switch (cmd) {
-        case kCmdToggleOverlay:
-            g_cfg.overlayEnabled = !g_cfg.overlayEnabled;
-            LogLine(L"overlayEnabled=%d", g_cfg.overlayEnabled ? 1 : 0);
-            SaveConfig(g_cfg);
-            UpdateOverlay(true);
-            break;
         case kCmdReload:
             ReloadConfigAndApply();
             break;
@@ -488,6 +567,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     g_cfg = DefaultConfig();
     LoadConfig(g_cfg);
+    g_overlayDurationMs = LoadOverlayDurationMs();
+    LogLine(L"overlay duration loaded=%d ms", g_overlayDurationMs);
 
     g_hInst = hInst;
 
