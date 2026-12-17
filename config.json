@@ -1,0 +1,17 @@
+{
+  "width": 0,
+  "height": 0,
+  "paddingX": 12,
+  "paddingY": 6,
+  "shiftThresholdMs": 150,
+  "cornerRadius": 8,
+  "fontSize": 20,
+  "fontFace": "Microsoft YaHei UI",
+  "backgroundColor": "#50000000",
+  "chineseColor": "#FFFFFF00",
+  "englishColor": "#FF00FFFF",
+  "upperCaseColor": "#FF00FF00",
+  "overlayEnabled": true,
+  "overlayOffsetX": 40,
+  "overlayOffsetY": 0
+}

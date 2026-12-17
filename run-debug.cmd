@@ -1,0 +1,7 @@
+@echo off
+setlocal
+call "%~dp0run.cmd" --debug
+echo.
+if defined LOCALAPPDATA (echo Debug log: %LOCALAPPDATA%\InputStatus-v0.2.0\debug.log) else (echo Debug log: %TEMP%\InputStatus-v0.2.0\debug.log)
+pause
+endlocal
