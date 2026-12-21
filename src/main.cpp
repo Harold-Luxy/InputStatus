@@ -15,11 +15,11 @@
 #include "log.h"
 #include "render.h"
 
-#define INPUTSTATUS_VERSION L"0.2.1"
+#define INPUTSTATUS_VERSION L"0.2.2"
 
 static const wchar_t* kHostClass = L"InputStatusHost";
 static const wchar_t* kOverlayClass = L"InputStatusOverlay";
-static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.1_SingleInstance";
+static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.2_SingleInstance";
 static const int kAppIconId = 101;
 
 static const UINT WM_APP_TRAY = WM_APP + 20;
@@ -27,6 +27,9 @@ static const UINT_PTR kTrayId = 1;
 static const UINT_PTR kCapsTimerId = 1;
 static const UINT_PTR kShiftTimerId = 2;
 static const UINT_PTR kCursorTimerId = 3;
+static const UINT_PTR kImePredictTimerId = 4;
+static const ULONGLONG kImePredictTimeoutMs = 300;
+static const int kImePredictMaxMisses = 2;
 
 static const int kCmdOverlayDurationBase = 1100;
 static const int kCmdReload = 1010;
@@ -53,6 +56,12 @@ static HWND g_host = nullptr;
 static HWND g_overlay = nullptr;
 static Config g_cfg;
 static ImeMode g_imeMode = ImeMode::Unknown;
+static ImeMode g_effImeMode = ImeMode::Unknown; // confirmed mode or active Shift-click prediction
+static ImeMode g_predictedImeMode = ImeMode::Unknown;
+static bool g_shiftPredictEnabled = true;
+static int g_shiftPredictMisses = 0;
+static bool g_shiftChordDirty = false;
+static ULONGLONG g_lastImeStateTick = 0;
 static bool g_capsOn = false;
 static bool g_shiftPhysDown = false;
 static bool g_shiftLongHeld = false;
@@ -182,9 +191,50 @@ static GlyphKind ComputeGlyph() {
         return GlyphKind::CapsA;                    // CapsLock on + Shift not held -> "A"
     }
     if (g_shiftLongHeld) return GlyphKind::CapsA;    // CapsLock off + Shift long-held -> "A"
-    if (g_imeMode == ImeMode::Chinese) return GlyphKind::Chinese;
-    if (g_imeMode == ImeMode::English) return GlyphKind::English;
+    if (g_effImeMode == ImeMode::Chinese) return GlyphKind::Chinese;
+    if (g_effImeMode == ImeMode::English) return GlyphKind::English;
     return GlyphKind::None;
+}
+
+static bool IsShiftKey(USHORT vk) {
+    return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+}
+
+static void PollShiftChordMouse() {
+    if (!g_shiftPhysDown || g_shiftChordDirty) return;
+    static const int buttons[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+    for (int b : buttons) {
+        if (GetAsyncKeyState(b) & 0x8000) {
+            g_shiftChordDirty = true;
+            LogLine(L"Shift chord: mouse button down");
+            return;
+        }
+    }
+}
+
+static bool TryPredictImeOnShiftRelease() {
+    if (!g_shiftPredictEnabled) return false;
+    if (!g_prevIBeam) return false;
+    if (g_predictedImeMode != ImeMode::Unknown) return false;
+    if (g_imeMode != ImeMode::Chinese && g_imeMode != ImeMode::English) return false;
+    if (g_shiftChordDirty) {
+        LogLine(L"IME predict skipped: modified Shift chord");
+        return false;
+    }
+    if (GetTickCount64() - g_lastImeStateTick < 50) {
+        LogLine(L"IME predict skipped: recent UIA update");
+        return false;
+    }
+    ImeMode predicted = (g_imeMode == ImeMode::Chinese) ? ImeMode::English : ImeMode::Chinese;
+    if (!SetTimer(g_host, kImePredictTimerId, (UINT)kImePredictTimeoutMs, nullptr)) {
+        LogLine(L"IME predict skipped: SetTimer failed");
+        return false;
+    }
+    g_predictedImeMode = predicted;
+    g_effImeMode = predicted;
+    LogLine(L"IME predict mode=%d confirmed=%d timeout=%d ms",
+            (int)predicted, (int)g_imeMode, (int)kImePredictTimeoutMs);
+    return true;
 }
 
 static void HideOverlay() {
@@ -196,12 +246,18 @@ static void HideOverlay() {
 }
 
 static void UpdateOverlay(bool force) {
+    PollShiftChordMouse();
     GlyphKind want = ComputeGlyph();
     if (!g_overlay) return;
 
     POINT pt{};
     bool isIBeam = false;
     bool cursorOk = QueryCursorState(pt, isIBeam);
+    if (isIBeam && !g_prevIBeam) {
+        // Entering text: make sure the mode is current even if the IME does
+        // not emit UIA NameProperty events.
+        RequestImeRefresh();
+    }
     bool baseVisible = want != GlyphKind::None && cursorOk && isIBeam;
     bool trigger = baseVisible && (force || want != g_prevGlyph || (isIBeam && !g_prevIBeam));
     if (trigger) {
@@ -310,8 +366,8 @@ static void OnShiftPhysicalChanged(bool down) {
         if (g_shiftLongHeld) {
             g_shiftLongHeld = false;
             LogLine(L"Shift long-held=0");
-            UpdateOverlay(false);
         }
+        UpdateOverlay(false);
         return;
     }
     if (g_cfg.shiftThresholdMs <= 0) {
@@ -329,7 +385,23 @@ static void OnShiftPhysicalChanged(bool down) {
 static void RefreshModifiers() {
     bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     if (shift != g_shiftPhysDown) {
+        bool wasDown = g_shiftPhysDown;
+        if (!shift && wasDown) {
+            PollShiftChordMouse();
+            TryPredictImeOnShiftRelease();
+        }
         g_shiftPhysDown = shift;
+        if (shift) {
+            g_shiftChordDirty = false;
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) ||
+                (GetAsyncKeyState(VK_MENU) & 0x8000) ||
+                (GetAsyncKeyState(VK_LWIN) & 0x8000) ||
+                (GetAsyncKeyState(VK_RWIN) & 0x8000)) {
+                g_shiftChordDirty = true;
+                LogLine(L"Shift chord: another modifier already down");
+            }
+            PollShiftChordMouse();
+        }
         LogLine(L"Shift physical=%d", shift ? 1 : 0);
         OnShiftPhysicalChanged(shift);
     }
@@ -363,7 +435,16 @@ static void HandleRawInput(LPARAM lParam) {
             SetTimer(g_host, kCapsTimerId, 25, nullptr);
         }
     }
+    if (g_shiftPhysDown && !IsShiftKey(vk)) {
+        g_shiftChordDirty = true;
+    }
     RefreshModifiers();
+    if (!down && g_prevIBeam) {
+        bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool modeSwitchKey = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                              (vk == VK_SPACE && ctrlDown));
+        if (modeSwitchKey) RequestImeRefresh();
+    }
     if (vk == VK_CAPITAL) RefreshCaps();
 }
 
@@ -517,9 +598,49 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 UpdateOverlay(false);
                 return 0;
             }
+            if (wParam == kImePredictTimerId) {
+                KillTimer(hwnd, kImePredictTimerId);
+                if (g_predictedImeMode != ImeMode::Unknown) {
+                    ++g_shiftPredictMisses;
+                    if (g_shiftPredictMisses >= kImePredictMaxMisses) {
+                        g_shiftPredictEnabled = false;
+                        LogLine(L"IME predict disabled: misses=%d", g_shiftPredictMisses);
+                    }
+                    LogLine(L"IME predict timeout: predicted=%d confirmed=%d misses=%d enabled=%d",
+                            (int)g_predictedImeMode, (int)g_imeMode, g_shiftPredictMisses,
+                            g_shiftPredictEnabled ? 1 : 0);
+                    g_predictedImeMode = ImeMode::Unknown;
+                    g_effImeMode = g_imeMode;
+                    UpdateOverlay(false);
+                }
+                return 0;
+            }
             break;
         case WM_APP_IME_STATE:
-            g_imeMode = (ImeMode)wParam;
+            {
+                ImeMode newMode = (ImeMode)wParam;
+                g_lastImeStateTick = GetTickCount64();
+                if (g_predictedImeMode != ImeMode::Unknown) {
+                    if (newMode == g_predictedImeMode) {
+                        g_shiftPredictMisses = 0;
+                        LogLine(L"IME predict confirmed: mode=%d", (int)newMode);
+                    } else {
+                        ++g_shiftPredictMisses;
+                        LogLine(L"IME predict rejected: predicted=%d actual=%d misses=%d",
+                                (int)g_predictedImeMode, (int)newMode, g_shiftPredictMisses);
+                        if (g_shiftPredictMisses >= kImePredictMaxMisses) {
+                            g_shiftPredictEnabled = false;
+                            LogLine(L"IME predict disabled: misses=%d", g_shiftPredictMisses);
+                        }
+                    }
+                    g_predictedImeMode = ImeMode::Unknown;
+                    KillTimer(g_host, kImePredictTimerId);
+                } else {
+                    g_shiftPredictMisses = 0;
+                }
+                g_imeMode = newMode;
+                g_effImeMode = g_imeMode;
+            }
             LogLine(L"IME state=%d", (int)g_imeMode);
             UpdateOverlay(false);
             return 0;

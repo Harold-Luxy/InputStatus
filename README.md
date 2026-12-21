@@ -1,8 +1,8 @@
 # InputStatus
 
-Windows 微软拼音输入法状态提示小工具。原生 C++/Win32 源码，**不携带预编译 exe**；由 `run.cmd` 在本机按需编译并启动。
+Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）状态提示小工具。原生 C++/Win32 源码，**不携带预编译 exe**；由 `run.cmd` 在本机按需编译并启动。
 
-> 当前版本：**v0.2.1**（在 v0.2.0 基础上继续升级）
+> 当前版本：**v0.2.2**（在 v0.2.1 基础上增加对微软商店版“中文输入法”的支持）
 
 ## 效果图
 
@@ -16,7 +16,7 @@ Windows 微软拼音输入法状态提示小工具。原生 C++/Win32 源码，*
 ## 功能
 
 - 单字符状态显示：`中`（中文模式）/ `a`（英文模式）/ `A`（大写锁定）。
-- 状态来源：任务栏输入指示器 UIA 名称事件（事件驱动）；CapsLock 经 Raw Input + `GetKeyState` 读取。
+- 状态来源：任务栏输入指示器 UIA Name（优先事件驱动；对不发送事件的商店版“中文输入法”，在 Shift / Ctrl+Space 切换按键、进入 IBeam 时即时回读，并每 500 ms 定时兜底；支持微软拼音与微软商店版“中文输入法”）；CapsLock 经 Raw Input + `GetKeyState` 读取。
 - Shift 长按临时状态：按住超过阈值（默认 200 ms）时临时切换显示，松开立即恢复；不改变实际 IME / CapsLock 状态。
 - 仅当鼠标光标为 IBeam（`IDC_IBEAM` 32513）时，在光标旁显示悬浮窗；其余时候隐藏。悬浮窗点击穿透、不抢焦点、不进任务栏/Alt+Tab。
 - 托盘右键菜单的“悬浮窗持续时间”子菜单可选择 `常驻` / `0.5秒` / `1秒` / `2秒` / `3秒`；另有“重新加载配置”和“退出”。
@@ -42,9 +42,9 @@ Windows 微软拼音输入法状态提示小工具。原生 C++/Win32 源码，*
 - **双击 `run.cmd` 运行**：
   - 首次运行或 `src\` 源码/资源有改动时，`build.ps1` 会自动查找本机 VS 2022 Build Tools（C++ 生成工具）并编译；
   - 源码未变时直接使用缓存，不再重复编译；
-- 编译产物（`InputStatus.exe`、`obj\`、`build-last.cmd`、`debug.log`）放在 `%LOCALAPPDATA%\InputStatus-v0.2.1\`，**不会在项目文件夹里生成 exe**；删除该缓存目录后下次运行会自动重新编译；
+  - 编译产物（`InputStatus.exe`、`obj\`、`build-last.cmd`、`debug.log`）放在 `%LOCALAPPDATA%\InputStatus-v0.2.2\`，**不会在项目文件夹里生成 exe**；删除该缓存目录后下次运行会自动重新编译；
   - 启动由 cmd 的 `start` 完成。
-- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于 `%LOCALAPPDATA%\InputStatus-v0.2.1\debug.log`（脚本结束时会打印完整路径）。
+- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于 `%LOCALAPPDATA%\InputStatus-v0.2.2\debug.log`（脚本结束时会打印完整路径）。
 - 依赖：Windows 10/11、系统自带的 Windows PowerShell 5.1、Visual Studio 2022 Build Tools（MSVC v143，x64）与 Windows SDK；不需要 .NET/WPF 运行时。
 - 环境变量：`run.cmd` 自动设置 `INPUTSTATUS_CONFIG=<本文件夹>\config.json`；未设置时程序默认读取 exe 同目录的 `config.json`；`run-debug.cmd` 会设置 `INPUTSTATUS_DEBUG=1`。
 
@@ -62,6 +62,7 @@ Windows 微软拼音输入法状态提示小工具。原生 C++/Win32 源码，*
   - `重新加载配置`：重新读取 `config.json`；
   - `退出`。
 - 托盘菜单选项即时生效；悬浮窗持续时间保存到当前用户设置，不写入 `config.json`。配置文件只读，运行中的修改点“重新加载配置”生效。
+- **Shift 切换跟手性**：微软商店版“中文输入法”在单独释放 Shift（无其他键或鼠标键介入，无论短按还是长按）时切换中/英，但任务栏 UIA 名称比实际切换晚约 70–90 ms。光标在 IBeam 时，对干净的 Shift 释放做乐观显示预测（立即显示反向的 `中`/`a`），随后以 UIA 实际模式确认；300 ms 未确认或确认不一致则回滚真实值，连续两次预测失败自动停用预测。实测 `Shift+字母` 等组合键不会切换模式，因此这类 Shift 不参与预测，也不会产生预测延迟或闪现。
 
 ## 配置 `config.json`
 
@@ -91,18 +92,19 @@ Windows 微软拼音输入法状态提示小工具。原生 C++/Win32 源码，*
 
 ## 调试日志
 
-`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 `%LOCALAPPDATA%\InputStatus-v0.2.1\debug.log`（每次启动覆盖），记录完整性级别、配置路径与参数、UIA 状态变化、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
+`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 `%LOCALAPPDATA%\InputStatus-v0.2.2\debug.log`（每次启动覆盖），记录完整性级别、配置路径与参数、UIA 候选/选中指示器、UIA 状态变化（含 `UIA: refresh/poll/fastpoll name=...`）、Shift 预测日志（`IME predict ...`）、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
 
 ## 构建与缓存
 
 - 正常无需手动构建：`run.cmd` 自动判断并编译。
-- 强制重新编译：删除 `%LOCALAPPDATA%\InputStatus-v0.2.1\InputStatus.exe` 后再次双击 `run.cmd`。
+- 强制重新编译：删除 `%LOCALAPPDATA%\InputStatus-v0.2.2\InputStatus.exe` 后再次双击 `run.cmd`。
 - `build.ps1` 通过 `vswhere` 查找已安装的 VS（含 C++ 工具），回退查找 VS 2022 BuildTools/Community 默认路径，然后调用 `rc.exe` 编译图标资源、调用 `cl.exe`（`/O2 /MT`，静态 CRT）生成单个 exe；链接 `shcore.lib` 用于按显示器读取 DPI。
 
 ## 已知限制
 
 - 中/英文状态来自任务栏输入指示器的 UIA 名称事件，进程需以 Medium 完整性运行（`run.cmd` 路径满足）；任务栏输入指示器需常显。
-- 仅支持简体中文 Windows 的微软拼音指示器名称（`中文模式` / `英语模式`，兼容 `英文输入`）。
+- 支持简体中文 Windows 的微软拼音指示器名称（`中文模式` / `英语模式`，兼容 `英文输入`）以及微软商店版“中文输入法”（BingKeyboard 1.0.0.20590 实测：`中文模式` / `英文模式`）。同时存在多个任务栏输入指示按钮时，优先选择能解析出模式的按钮；其他未按上述名称暴露模式的输入法不支持。
+- 微软商店版“中文输入法”实测不发送 UIA `NameProperty` 变更事件，因此绑定后每 500 ms 回读一次该元素的 `CurrentName`，并在光标进入 IBeam 或 Shift / Ctrl+Space 切换按键释放时即时回读；若任务栏名称尚未更新，会在 300 ms 内以 15 ms 间隔快查。仅在解析出的模式与原状态不同时更新状态（常驻调试日志只记录变化，不逐次刷屏）。
 - **IBeam 识别**用 `GetCursorInfo().hCursor` 与 `LoadCursorW(NULL, IDC_IBEAM)` 比较；如果其他软件（例如光标替换工具）替换了系统 IBeam 光标，可能识别不到，悬浮窗将不显示。
 - 仅当鼠标光标处于 IBeam 状态时显示悬浮窗；鼠标离开文本区域后隐藏。
 - 首次运行需要编译；运行时首次 GDI+ 字体加载可能有约 0.4–0.8 秒首帧延迟。

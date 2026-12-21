@@ -18,15 +18,9 @@ static bool g_subscribed = false;
 static const UINT kWorkerReacquire = WM_APP + 10;
 static const UINT kWorkerQuit = WM_APP + 11;
 static const UINT kWorkerNameEvent = WM_APP + 12;
+static const UINT kWorkerRefreshNow = WM_APP + 13;
 static const UINT_PTR kRetryTimerId = 1;
 static const UINT_PTR kDebounceTimerId = 2;
-
-static ImeMode ParseImeName(const wchar_t* name) {
-    if (!name) return ImeMode::Unknown;
-    if (wcsstr(name, L"中文模式")) return ImeMode::Chinese;
-    if (wcsstr(name, L"英语模式") || wcsstr(name, L"英文输入")) return ImeMode::English;
-    return ImeMode::Unknown;
-}
 
 class NameHandler : public IUIAutomationPropertyChangedEventHandler {
 public:
@@ -84,27 +78,40 @@ static IUIAutomationElement* FindIndicator(IUIAutomation* uia) {
     if (SUCCEEDED(hr) && arr) arr->get_Length(&len);
     LogLine(L"UIA: FindAll hr=0x%08X count=%d", (unsigned)hr, len);
 
-    IUIAutomationElement* found = nullptr;
-    for (int i = 0; i < len && !found; ++i) {
+    // Select the element whose Name actually changes with the Chinese/English
+    // mode. Newer keyboard layouts (e.g. the Store 中文输入法) may add a second
+    // "任务栏输入指示" button that only names the active language/layout, so a
+    // name prefix alone is not enough: prefer a recognized mode indicator.
+    IUIAutomationElement* recognizedIndicator = nullptr; // tier 1
+    IUIAutomationElement* recognizedTrayButton = nullptr; // tier 2 (previous fallback)
+    IUIAutomationElement* anyIndicator = nullptr;         // tier 3 (previous first match)
+    for (int i = 0; i < len; ++i) {
         IUIAutomationElement* e = nullptr;
         if (FAILED(arr->GetElement(i, &e)) || !e) continue;
         BSTR name = nullptr, cls = nullptr;
         e->get_CurrentName(&name);
         e->get_CurrentClassName(&cls);
-        bool match = false;
-        if (name) {
-            if (wcsstr(name, L"任务栏输入指示")) match = true;
-            else if (ParseImeName(name) != ImeMode::Unknown && cls &&
-                     wcscmp(cls, L"SystemTray.NormalButton") == 0) match = true;
-        }
-        if (match) {
-            found = e;
-            found->AddRef();
+        bool normalTrayButton = cls && wcscmp(cls, L"SystemTray.NormalButton") == 0;
+        bool inputIndicator = name && wcsstr(name, L"任务栏输入指示") != nullptr;
+        ImeMode parsed = ParseImeName(name);
+        int tier = 0;
+        if (inputIndicator && parsed != ImeMode::Unknown) tier = 1;
+        else if (normalTrayButton && parsed != ImeMode::Unknown) tier = 2;
+        else if (inputIndicator) tier = 3;
+
+        if (tier != 0) {
             BSTR aid = nullptr;
             e->get_CurrentAutomationId(&aid);
-            LogLine(L"UIA: indicator name=%ls aid=%ls cls=%ls", name ? name : L"",
-                    aid ? aid : L"", cls ? cls : L"");
+            LogLine(L"UIA: candidate idx=%d tier=%d mode=%d name=%ls aid=%ls cls=%ls",
+                    i, tier, (int)parsed, name ? name : L"", aid ? aid : L"", cls ? cls : L"");
             if (aid) SysFreeString(aid);
+            IUIAutomationElement** slot = (tier == 1) ? &recognizedIndicator
+                                         : (tier == 2) ? &recognizedTrayButton
+                                                       : &anyIndicator;
+            if (!*slot) {
+                e->AddRef();
+                *slot = e;
+            }
         }
         if (name) SysFreeString(name);
         if (cls) SysFreeString(cls);
@@ -113,6 +120,18 @@ static IUIAutomationElement* FindIndicator(IUIAutomation* uia) {
     if (arr) arr->Release();
     cond->Release();
     root->Release();
+
+    int foundTier = recognizedIndicator ? 1 : (recognizedTrayButton ? 2 : (anyIndicator ? 3 : 0));
+    IUIAutomationElement* found = recognizedIndicator ? recognizedIndicator
+                                : (recognizedTrayButton ? recognizedTrayButton : anyIndicator);
+    if (recognizedIndicator && recognizedIndicator != found) recognizedIndicator->Release();
+    if (recognizedTrayButton && recognizedTrayButton != found) recognizedTrayButton->Release();
+    if (anyIndicator && anyIndicator != found) anyIndicator->Release();
+    if (found) {
+        LogLine(L"UIA: selected tier=%d", foundTier);
+    } else {
+        LogLine(L"UIA: no input indicator candidate");
+    }
     return found;
 }
 
@@ -177,11 +196,54 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     }
     UINT_PTR retryTimerId = 0;
     UINT_PTR debounceTimerId = 0;
+    UINT_PTR pollTimerId = 0;
+    UINT_PTR fastPollTimerId = 0;
+    ULONGLONG fastPollUntil = 0;
     if (uia) {
+        // The Store 中文输入法 (BingKeyboard) updates the taskbar indicator's
+        // UIA Name but does not deliver NameProperty changed events. Keep
+        // events for classic Microsoft Pinyin, periodically poll CurrentName
+        // as a fallback, and use RequestImeRefresh() for immediate re-reads
+        // around mode-switch keys and when the cursor enters an I-beam.
+        pollTimerId = SetTimer(nullptr, 0, 500, nullptr);
         if (!TryAttach(uia, true)) {
             retryTimerId = SetTimer(nullptr, 0, 5000, nullptr);
         }
     }
+
+    auto readCurrentName = [&](const wchar_t* source) -> bool {
+        if (!g_target) return false;
+        BSTR name = nullptr;
+        HRESULT getHr = g_target->get_CurrentName(&name);
+        if (FAILED(getHr) || !name) {
+            LogLine(L"UIA: %ls CurrentName failed hr=0x%08X", source, (unsigned)getHr);
+            if (name) SysFreeString(name);
+            return false;
+        }
+        ImeMode mode = ParseImeName(name);
+        if (mode != ImeMode::Unknown && mode != g_lastMode) {
+            LogLine(L"UIA: %ls name=%ls mode=%d", source, name, (int)mode);
+            g_lastMode = mode;
+            PostMessageW(g_notify, WM_APP_IME_STATE, (WPARAM)mode, 0);
+            if (fastPollTimerId) {
+                KillTimer(nullptr, fastPollTimerId);
+                fastPollTimerId = 0;
+                fastPollUntil = 0;
+            }
+        }
+        SysFreeString(name);
+        return true;
+    };
+    auto recoverAfterReadFailure = [&]() {
+        if (!uia) return;
+        if (debounceTimerId) { KillTimer(nullptr, debounceTimerId); debounceTimerId = 0; }
+        Detach(uia);
+        if (TryAttach(uia, true)) {
+            if (retryTimerId) { KillTimer(nullptr, retryTimerId); retryTimerId = 0; }
+        } else if (!retryTimerId) {
+            retryTimerId = SetTimer(nullptr, 0, 5000, nullptr);
+        }
+    };
 
     while (true) {
         BOOL r = GetMessageW(&msg, nullptr, 0, 0);
@@ -194,8 +256,23 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             }
             continue;
         }
+        if (msg.message == kWorkerRefreshNow) {
+            if (uia && g_target) {
+                ImeMode before = g_lastMode;
+                if (!readCurrentName(L"refresh")) {
+                    recoverAfterReadFailure();
+                } else if (g_lastMode == before) {
+                    // The taskbar Name may update a few milliseconds after the
+                    // key event; follow up briefly at a faster rate.
+                    fastPollUntil = GetTickCount64() + 300;
+                    if (!fastPollTimerId) fastPollTimerId = SetTimer(nullptr, 0, 15, nullptr);
+                }
+            }
+            continue;
+        }
         if (msg.message == kWorkerReacquire) {
             if (debounceTimerId) { KillTimer(nullptr, debounceTimerId); debounceTimerId = 0; }
+            if (fastPollTimerId) { KillTimer(nullptr, fastPollTimerId); fastPollTimerId = 0; fastPollUntil = 0; }
             if (uia) {
                 Detach(uia);
                 if (TryAttach(uia, true)) {
@@ -215,6 +292,23 @@ static DWORD WINAPI WorkerThread(LPVOID) {
                 } else {
                     retryTimerId = SetTimer(nullptr, 0, 5000, nullptr);
                 }
+            }
+            continue;
+        }
+        if (msg.message == WM_TIMER && msg.hwnd == nullptr && pollTimerId && msg.wParam == pollTimerId) {
+            if (uia && g_target) {
+                if (!readCurrentName(L"poll")) recoverAfterReadFailure();
+            }
+            continue;
+        }
+        if (msg.message == WM_TIMER && msg.hwnd == nullptr && fastPollTimerId && msg.wParam == fastPollTimerId) {
+            if (uia && g_target) {
+                if (!readCurrentName(L"fastpoll")) recoverAfterReadFailure();
+            }
+            if (fastPollTimerId && GetTickCount64() >= fastPollUntil) {
+                KillTimer(nullptr, fastPollTimerId);
+                fastPollTimerId = 0;
+                fastPollUntil = 0;
             }
             continue;
         }
@@ -261,6 +355,8 @@ static DWORD WINAPI WorkerThread(LPVOID) {
 
     if (retryTimerId) KillTimer(nullptr, retryTimerId);
     if (debounceTimerId) KillTimer(nullptr, debounceTimerId);
+    if (pollTimerId) KillTimer(nullptr, pollTimerId);
+    if (fastPollTimerId) KillTimer(nullptr, fastPollTimerId);
     if (uia) {
         Detach(uia);
         uia->Release();
@@ -301,4 +397,8 @@ void StopImeWatcher() {
 
 void RequestImeReacquire() {
     if (g_threadId) PostThreadMessageW(g_threadId, kWorkerReacquire, 0, 0);
+}
+
+void RequestImeRefresh() {
+    if (g_threadId) PostThreadMessageW(g_threadId, kWorkerRefreshNow, 0, 0);
 }
