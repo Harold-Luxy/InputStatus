@@ -3,6 +3,7 @@
 
 #include <uiautomation.h>
 #include <wchar.h>
+#include <atomic>
 #include <string>
 
 static HANDLE g_thread = nullptr;
@@ -14,6 +15,7 @@ static ImeMode g_lastMode = ImeMode::Unknown; // worker thread only
 static IUIAutomationElement* g_target = nullptr; // worker thread only
 static IUIAutomationPropertyChangedEventHandler* g_handler = nullptr; // worker thread only
 static bool g_subscribed = false;
+static std::atomic<bool> g_pollActive{false};
 
 static const UINT kWorkerReacquire = WM_APP + 10;
 static const UINT kWorkerQuit = WM_APP + 11;
@@ -203,8 +205,9 @@ static DWORD WINAPI WorkerThread(LPVOID) {
         // The Store 中文输入法 (BingKeyboard) updates the taskbar indicator's
         // UIA Name but does not deliver NameProperty changed events. Keep
         // events for classic Microsoft Pinyin, periodically poll CurrentName
-        // as a fallback, and use RequestImeRefresh() for immediate re-reads
-        // around mode-switch keys and when the cursor enters an I-beam.
+        // as a fallback only while the cursor is over text (I-beam), and use
+        // RequestImeRefresh() for immediate re-reads around mode-switch keys
+        // and when the cursor enters an I-beam.
         pollTimerId = SetTimer(nullptr, 0, 500, nullptr);
         if (!TryAttach(uia, true)) {
             retryTimerId = SetTimer(nullptr, 0, 5000, nullptr);
@@ -257,7 +260,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             continue;
         }
         if (msg.message == kWorkerRefreshNow) {
-            if (uia && g_target) {
+            if (g_pollActive.load(std::memory_order_relaxed) && uia && g_target) {
                 ImeMode before = g_lastMode;
                 if (!readCurrentName(L"refresh")) {
                     recoverAfterReadFailure();
@@ -296,12 +299,18 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             continue;
         }
         if (msg.message == WM_TIMER && msg.hwnd == nullptr && pollTimerId && msg.wParam == pollTimerId) {
-            if (uia && g_target) {
+            if (g_pollActive.load(std::memory_order_relaxed) && uia && g_target) {
                 if (!readCurrentName(L"poll")) recoverAfterReadFailure();
             }
             continue;
         }
         if (msg.message == WM_TIMER && msg.hwnd == nullptr && fastPollTimerId && msg.wParam == fastPollTimerId) {
+            if (!g_pollActive.load(std::memory_order_relaxed)) {
+                KillTimer(nullptr, fastPollTimerId);
+                fastPollTimerId = 0;
+                fastPollUntil = 0;
+                continue;
+            }
             if (uia && g_target) {
                 if (!readCurrentName(L"fastpoll")) recoverAfterReadFailure();
             }
@@ -401,4 +410,9 @@ void RequestImeReacquire() {
 
 void RequestImeRefresh() {
     if (g_threadId) PostThreadMessageW(g_threadId, kWorkerRefreshNow, 0, 0);
+}
+
+void SetImePollingActive(bool active) {
+    bool previous = g_pollActive.exchange(active, std::memory_order_relaxed);
+    if (previous != active) LogLine(L"UIA: polling active=%d", active ? 1 : 0);
 }

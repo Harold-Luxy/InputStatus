@@ -28,3 +28,4 @@ bool StartImeWatcher(HWND notifyWnd);
 void StopImeWatcher();
 void RequestImeReacquire();
 void RequestImeRefresh();
+void SetImePollingActive(bool active);

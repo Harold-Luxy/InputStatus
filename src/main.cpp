@@ -15,11 +15,11 @@
 #include "log.h"
 #include "render.h"
 
-#define INPUTSTATUS_VERSION L"0.2.2"
+#define INPUTSTATUS_VERSION L"0.2.25"
 
 static const wchar_t* kHostClass = L"InputStatusHost";
 static const wchar_t* kOverlayClass = L"InputStatusOverlay";
-static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.2_SingleInstance";
+static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.25_SingleInstance";
 static const int kAppIconId = 101;
 
 static const UINT WM_APP_TRAY = WM_APP + 20;
@@ -253,10 +253,12 @@ static void UpdateOverlay(bool force) {
     POINT pt{};
     bool isIBeam = false;
     bool cursorOk = QueryCursorState(pt, isIBeam);
-    if (isIBeam && !g_prevIBeam) {
-        // Entering text: make sure the mode is current even if the IME does
-        // not emit UIA NameProperty events.
-        RequestImeRefresh();
+    if (isIBeam != g_prevIBeam) {
+        // The 500 ms UIA fallback poll only runs while the cursor is IBeam.
+        // Entering text also requests an immediate read, since the mode may
+        // have changed while the cursor was elsewhere.
+        SetImePollingActive(isIBeam);
+        if (isIBeam) RequestImeRefresh();
     }
     bool baseVisible = want != GlyphKind::None && cursorOk && isIBeam;
     bool trigger = baseVisible && (force || want != g_prevGlyph || (isIBeam && !g_prevIBeam));
