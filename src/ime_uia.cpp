@@ -5,6 +5,7 @@
 #include <wchar.h>
 #include <atomic>
 #include <string>
+#include <vector>
 
 static HANDLE g_thread = nullptr;
 static DWORD g_threadId = 0;
@@ -84,22 +85,21 @@ static IUIAutomationElement* FindIndicator(IUIAutomation* uia) {
     // mode. Newer keyboard layouts (e.g. the Store 中文输入法) may add a second
     // "任务栏输入指示" button that only names the active language/layout, so a
     // name prefix alone is not enough: prefer a recognized mode indicator.
-    IUIAutomationElement* recognizedIndicator = nullptr; // tier 1
-    IUIAutomationElement* recognizedTrayButton = nullptr; // tier 2 (previous fallback)
-    IUIAutomationElement* anyIndicator = nullptr;         // tier 3 (previous first match)
+    struct CandidateRecord {
+        IUIAutomationElement* element = nullptr;
+        std::wstring name;
+        std::wstring className;
+        int tier = 0;
+    };
+    std::vector<CandidateRecord> records;
     for (int i = 0; i < len; ++i) {
         IUIAutomationElement* e = nullptr;
         if (FAILED(arr->GetElement(i, &e)) || !e) continue;
         BSTR name = nullptr, cls = nullptr;
         e->get_CurrentName(&name);
         e->get_CurrentClassName(&cls);
-        bool normalTrayButton = cls && wcscmp(cls, L"SystemTray.NormalButton") == 0;
-        bool inputIndicator = name && wcsstr(name, L"任务栏输入指示") != nullptr;
         ImeMode parsed = ParseImeName(name);
-        int tier = 0;
-        if (inputIndicator && parsed != ImeMode::Unknown) tier = 1;
-        else if (normalTrayButton && parsed != ImeMode::Unknown) tier = 2;
-        else if (inputIndicator) tier = 3;
+        int tier = ImeIndicatorTier(name, cls);
 
         if (tier != 0) {
             BSTR aid = nullptr;
@@ -107,13 +107,13 @@ static IUIAutomationElement* FindIndicator(IUIAutomation* uia) {
             LogLine(L"UIA: candidate idx=%d tier=%d mode=%d name=%ls aid=%ls cls=%ls",
                     i, tier, (int)parsed, name ? name : L"", aid ? aid : L"", cls ? cls : L"");
             if (aid) SysFreeString(aid);
-            IUIAutomationElement** slot = (tier == 1) ? &recognizedIndicator
-                                         : (tier == 2) ? &recognizedTrayButton
-                                                       : &anyIndicator;
-            if (!*slot) {
-                e->AddRef();
-                *slot = e;
-            }
+            CandidateRecord rec;
+            rec.element = e;
+            e->AddRef();
+            if (name) rec.name.assign(name);
+            if (cls) rec.className.assign(cls);
+            rec.tier = tier;
+            records.push_back(std::move(rec));
         }
         if (name) SysFreeString(name);
         if (cls) SysFreeString(cls);
@@ -123,12 +123,22 @@ static IUIAutomationElement* FindIndicator(IUIAutomation* uia) {
     cond->Release();
     root->Release();
 
-    int foundTier = recognizedIndicator ? 1 : (recognizedTrayButton ? 2 : (anyIndicator ? 3 : 0));
-    IUIAutomationElement* found = recognizedIndicator ? recognizedIndicator
-                                : (recognizedTrayButton ? recognizedTrayButton : anyIndicator);
-    if (recognizedIndicator && recognizedIndicator != found) recognizedIndicator->Release();
-    if (recognizedTrayButton && recognizedTrayButton != found) recognizedTrayButton->Release();
-    if (anyIndicator && anyIndicator != found) anyIndicator->Release();
+    std::vector<ImeIndicatorCandidate> views;
+    views.reserve(records.size());
+    for (const CandidateRecord& rec : records) {
+        views.push_back({ rec.name.c_str(), rec.className.c_str() });
+    }
+    int chosen = SelectImeIndicatorIndex(views.data(), (int)views.size());
+    IUIAutomationElement* found = nullptr;
+    int foundTier = 0;
+    for (int i = 0; i < (int)records.size(); ++i) {
+        if (i == chosen) {
+            found = records[i].element;
+            foundTier = records[i].tier;
+        } else if (records[i].element) {
+            records[i].element->Release();
+        }
+    }
     if (found) {
         LogLine(L"UIA: selected tier=%d", foundTier);
     } else {

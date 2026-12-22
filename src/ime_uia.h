@@ -20,6 +20,38 @@ inline ImeMode ParseImeName(const wchar_t* name) {
     return ImeMode::Unknown;
 }
 
+// Pure taskbar-indicator selection policy, shared by production code and tests.
+// Tiers: 1 = input indicator with a recognized mode; 2 = other SystemTray
+// NormalButton with a recognized mode; 3 = any input indicator (fallback).
+struct ImeIndicatorCandidate {
+    const wchar_t* name = nullptr;
+    const wchar_t* className = nullptr;
+};
+
+inline int ImeIndicatorTier(const wchar_t* name, const wchar_t* className) {
+    bool normalTrayButton = className && wcscmp(className, L"SystemTray.NormalButton") == 0;
+    bool inputIndicator = name && wcsstr(name, L"任务栏输入指示") != nullptr;
+    ImeMode parsed = ParseImeName(name);
+    if (inputIndicator && parsed != ImeMode::Unknown) return 1;
+    if (normalTrayButton && parsed != ImeMode::Unknown) return 2;
+    if (inputIndicator) return 3;
+    return 0;
+}
+
+inline int SelectImeIndicatorIndex(const ImeIndicatorCandidate* candidates, int count) {
+    if (!candidates || count <= 0) return -1;
+    int bestIndex = -1;
+    int bestTier = 4;
+    for (int i = 0; i < count; ++i) {
+        int tier = ImeIndicatorTier(candidates[i].name, candidates[i].className);
+        if (tier > 0 && tier < bestTier) {
+            bestTier = tier;
+            bestIndex = i;
+        }
+    }
+    return bestIndex;
+}
+
 // Host window receives this message when the Chinese/English mode changes.
 // wParam is (WPARAM)ImeMode.
 constexpr UINT WM_APP_IME_STATE = WM_APP + 1;

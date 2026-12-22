@@ -2,7 +2,7 @@
 
 Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）状态提示小工具。原生 C++/Win32 源码，**不携带预编译 exe**；由 `run.cmd` 在本机按需编译并启动。
 
-> 当前版本：**v0.2.25**（在 v0.2.2 基础上优化：UIA 兜底回读仅在 IBeam 光标期间运行）
+> 当前版本：**v0.2.27**（在 v0.2.25 基础上补充纯逻辑测试与 Shift 预测状态机整理，不改变运行行为）
 
 完整版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -44,9 +44,9 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 - **双击 `run.cmd` 运行**：
   - 首次运行或 `src\` 源码/资源有改动时，`build.ps1` 会自动查找本机 VS 2022 Build Tools（C++ 生成工具）并编译；
   - 源码未变时直接使用缓存，不再重复编译；
-- 编译产物（`InputStatus.exe`、`obj\`、`build-last.cmd`、`debug.log`）放在 `%LOCALAPPDATA%\InputStatus-v0.2.25\`，**不会在项目文件夹里生成 exe**；删除该缓存目录后下次运行会自动重新编译；
+- 编译产物（`InputStatus.exe`、`obj\`、`build-last.cmd`、`debug.log`）放在 `%LOCALAPPDATA%\InputStatus-v0.2.27\`，**不会在项目文件夹里生成 exe**；删除该缓存目录后下次运行会自动重新编译；
   - 启动由 cmd 的 `start` 完成。
-- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于 `%LOCALAPPDATA%\InputStatus-v0.2.25\debug.log`（脚本结束时会打印完整路径）。
+- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于 `%LOCALAPPDATA%\InputStatus-v0.2.27\debug.log`（脚本结束时会打印完整路径）。
 - 依赖：Windows 10/11、系统自带的 Windows PowerShell 5.1、Visual Studio 2022 Build Tools（MSVC v143，x64）与 Windows SDK；不需要 .NET/WPF 运行时。
 - 环境变量：`run.cmd` 自动设置 `INPUTSTATUS_CONFIG=<本文件夹>\config.json`；未设置时程序默认读取 exe 同目录的 `config.json`；`run-debug.cmd` 会设置 `INPUTSTATUS_DEBUG=1`。
 
@@ -94,13 +94,28 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 
 ## 调试日志
 
-`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 `%LOCALAPPDATA%\InputStatus-v0.2.25\debug.log`（每次启动覆盖），记录完整性级别、配置路径与参数、UIA 候选/选中指示器、UIA 轮询启停（`UIA: polling active=...`）、UIA 状态变化（含 `UIA: refresh/poll/fastpoll name=...`）、Shift 预测日志（`IME predict ...`）、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
+`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 `%LOCALAPPDATA%\InputStatus-v0.2.27\debug.log`（每次启动覆盖），记录完整性级别、配置路径与参数、UIA 候选/选中指示器、UIA 轮询启停（`UIA: polling active=...`）、UIA 状态变化（含 `UIA: refresh/poll/fastpoll name=...`）、Shift 预测日志（`IME predict ...`）、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
 
 ## 构建与缓存
 
 - 正常无需手动构建：`run.cmd` 自动判断并编译。
-- 强制重新编译：删除 `%LOCALAPPDATA%\InputStatus-v0.2.25\InputStatus.exe` 后再次双击 `run.cmd`。
+- 强制重新编译：删除 `%LOCALAPPDATA%\InputStatus-v0.2.27\InputStatus.exe` 后再次双击 `run.cmd`。
 - `build.ps1` 通过 `vswhere` 查找已安装的 VS（含 C++ 工具），回退查找 VS 2022 BuildTools/Community 默认路径，然后调用 `rc.exe` 编译图标资源、调用 `cl.exe`（`/O2 /MT`，静态 CRT）生成单个 exe；链接 `shcore.lib` 用于按显示器读取 DPI。
+
+## 测试
+
+`tests\` 下是纯逻辑测试，不参与 exe 构建，也不影响程序运行：
+
+- `tests\test_ime_match.cpp`：`ParseImeName` 名称解析、任务栏指示器三级候选优先级与回退；
+- `tests\test_shift_predict.cpp`：Shift 预测状态机（干净 Shift、组合键跳过、确认、拒绝、超时、连续失败停用）。
+
+在项目目录下运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1
+```
+
+脚本使用同样的 VS Build Tools 将测试编译到 `%TEMP%\InputStatus-tests\`，全部通过后清理临时产物。
 
 ## 已知限制
 
