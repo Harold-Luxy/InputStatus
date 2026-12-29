@@ -1,8 +1,8 @@
 # InputStatus
 
-Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）状态提示小工具。原生 C++/Win32 源码，**不携带预编译 exe**；由 `run.cmd` 在本机按需编译并启动。
+Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）状态提示小工具。原生 C++/Win32 源码；由 `run.cmd` 在本机按需编译，exe 输出到项目根目录。
 
-> 当前版本：**v0.2.27**（在 v0.2.25 基础上补充纯逻辑测试与 Shift 预测状态机整理，不改变运行行为）
+> 当前版本：见 [VERSION](VERSION)。版本号只维护在该文件中；项目目录、缓存/日志目录和单实例互斥体均不带版本号。
 
 完整版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -21,7 +21,7 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 - 状态来源：任务栏输入指示器 UIA Name（优先事件驱动；对不发送事件的商店版“中文输入法”，在 Shift / Ctrl+Space 切换按键、进入 IBeam 时即时回读；500 ms 定时兜底仅在光标为 IBeam 时运行，离开 IBeam 暂停、进入时立即恢复；支持微软拼音与微软商店版“中文输入法”）；CapsLock 经 Raw Input + `GetKeyState` 读取。
 - Shift 长按临时状态：按住超过阈值（默认 200 ms）时临时切换显示，松开立即恢复；不改变实际 IME / CapsLock 状态。
 - 仅当鼠标光标为 IBeam（`IDC_IBEAM` 32513）时，在光标旁显示悬浮窗；其余时候隐藏。悬浮窗点击穿透、不抢焦点、不进任务栏/Alt+Tab。
-- 托盘右键菜单的“悬浮窗持续时间”子菜单可选择 `常驻` / `0.5秒` / `1秒` / `2秒` / `3秒`；另有“重新加载配置”和“退出”。
+- 托盘右键菜单的“悬浮窗持续时间”子菜单可选择 `常驻` / `0.5秒` / `1秒` / `2秒` / `3秒`；“开机自动启动”可切换当前用户开机启动；“重新加载配置”和“退出”。
 - 统一自定义应用图标（exe / 窗口类 / 托盘）。
 
 ## 显示规则
@@ -44,11 +44,12 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 - **双击 `run.cmd` 运行**：
   - 首次运行或 `src\` 源码/资源有改动时，`build.ps1` 会自动查找本机 VS 2022 Build Tools（C++ 生成工具）并编译；
   - 源码未变时直接使用缓存，不再重复编译；
-- 编译产物（`InputStatus.exe`、`obj\`、`build-last.cmd`、`debug.log`）放在 `%LOCALAPPDATA%\InputStatus-v0.2.27\`，**不会在项目文件夹里生成 exe**；删除该缓存目录后下次运行会自动重新编译；
+- 最终 exe 输出到项目根目录 `InputStatus.exe`（与 `config.json` 同目录）；`obj\`、`build-last.cmd`、版本生成头文件放在 `%LOCALAPPDATA%\InputStatus\`；删除项目根目录的 exe 或缓存目录后下次运行会重新编译；
   - 启动由 cmd 的 `start` 完成。
-- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于 `%LOCALAPPDATA%\InputStatus-v0.2.27\debug.log`（脚本结束时会打印完整路径）。
+- **双击 `run-debug.cmd`**：带 `INPUTSTATUS_DEBUG=1` 运行，日志位于项目根目录 `debug.log`（脚本结束时会打印完整路径）。
 - 依赖：Windows 10/11、系统自带的 Windows PowerShell 5.1、Visual Studio 2022 Build Tools（MSVC v143，x64）与 Windows SDK；不需要 .NET/WPF 运行时。
 - 环境变量：`run.cmd` 自动设置 `INPUTSTATUS_CONFIG=<本文件夹>\config.json`；未设置时程序默认读取 exe 同目录的 `config.json`；`run-debug.cmd` 会设置 `INPUTSTATUS_DEBUG=1`。
+- 命令行参数：支持 `--config <path>`（或 `--config=<path>`）覆盖配置文件路径；开机自动启动使用该参数，使直接启动 exe 时仍读取项目配置。
 
 ## 交互
 
@@ -62,6 +63,7 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 - **托盘图标右键菜单**：
   - `悬浮窗持续时间`：子菜单包含 `常驻`、`0.5秒`、`1秒`、`2秒`、`3秒`，当前选项带勾选；
   - `重新加载配置`：重新读取 `config.json`；
+  - `开机自动启动`：切换当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `InputStatus` 值；开启时指向当前运行的 `InputStatus.exe`，并带 `--config` 保留当前使用的配置文件，关闭时删除该值。菜单仅在 Run 值与当前 exe 及其配置命令一致时显示勾选；若 exe 或项目路径已变化，旧项会显示为未勾选，点击一次即覆盖为当前路径。直接启动不经过 `run.cmd`，因此请使用已经构建好的稳定 exe，移动或删除该 exe 后需要重新开关；
   - `退出`。
 - 托盘菜单选项即时生效；悬浮窗持续时间保存到当前用户设置，不写入 `config.json`。配置文件只读，运行中的修改点“重新加载配置”生效。
 - **Shift 切换跟手性**：微软商店版“中文输入法”在单独释放 Shift（无其他键或鼠标键介入，无论短按还是长按）时切换中/英，但任务栏 UIA 名称比实际切换晚约 70–90 ms。光标在 IBeam 时，对干净的 Shift 释放做乐观显示预测（立即显示反向的 `中`/`a`），随后以 UIA 实际模式确认；300 ms 未确认或确认不一致则回滚真实值，连续两次预测失败自动停用预测。实测 `Shift+字母` 等组合键不会切换模式，因此这类 Shift 不参与预测，也不会产生预测延迟或闪现。
@@ -94,13 +96,14 @@ Windows 中文输入法（微软拼音 / 微软商店版“中文输入法”）
 
 ## 调试日志
 
-`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 `%LOCALAPPDATA%\InputStatus-v0.2.27\debug.log`（每次启动覆盖），记录完整性级别、配置路径与参数、UIA 候选/选中指示器、UIA 轮询启停（`UIA: polling active=...`）、UIA 状态变化（含 `UIA: refresh/poll/fastpoll name=...`）、Shift 预测日志（`IME predict ...`）、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
+`run-debug.cmd` 或设置 `INPUTSTATUS_DEBUG=1` 后运行，日志写入 exe 同目录的 `debug.log`（通过 run-debug 启动时为项目根目录 `debug.log`，每次启动覆盖），记录完整性级别、配置路径与参数、UIA 候选/选中指示器、UIA 轮询启停（`UIA: polling active=...`）、UIA 状态变化（含 `UIA: refresh/poll/fastpoll name=...`）、Shift 预测日志（`IME predict ...`）、Shift/CapsLock 读数、悬浮窗 show/hide 及位置（只记录变化，不按鼠标移动刷屏）。
 
 ## 构建与缓存
 
 - 正常无需手动构建：`run.cmd` 自动判断并编译。
-- 强制重新编译：删除 `%LOCALAPPDATA%\InputStatus-v0.2.27\InputStatus.exe` 后再次双击 `run.cmd`。
-- `build.ps1` 通过 `vswhere` 查找已安装的 VS（含 C++ 工具），回退查找 VS 2022 BuildTools/Community 默认路径，然后调用 `rc.exe` 编译图标资源、调用 `cl.exe`（`/O2 /MT`，静态 CRT）生成单个 exe；链接 `shcore.lib` 用于按显示器读取 DPI。
+- 强制重新编译：删除项目根目录的 `InputStatus.exe` 后再次双击 `run.cmd`；也可删除 `%LOCALAPPDATA%\InputStatus\` 重建编译中间文件。
+- `VERSION` 是唯一的版本号来源：`build.ps1` 构建时读取它并生成本地头文件，再把版本号编入 exe；修改 `VERSION` 会触发重新编译。升级版本只需修改该文件，不必重命名项目目录、缓存目录或互斥体。
+- `build.ps1` 通过 `vswhere` 查找已安装的 VS（含 C++ 工具），回退查找 VS 2022 BuildTools/Community 默认路径，然后调用 `rc.exe` 编译图标资源、调用 `cl.exe`（`/O2 /MT`，静态 CRT）生成单个 exe；`-ExeDir` 指定 exe 输出目录（默认与 `-OutDir` 相同；`run.cmd` 传项目根目录）；链接 `shcore.lib` 用于按显示器读取 DPI。
 
 ## 测试
 

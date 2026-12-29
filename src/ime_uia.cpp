@@ -8,7 +8,7 @@
 #include <vector>
 
 static HANDLE g_thread = nullptr;
-static DWORD g_threadId = 0;
+static std::atomic<DWORD> g_threadId{0};
 static HANDLE g_ready = nullptr;
 static HWND g_notify = nullptr;
 
@@ -48,11 +48,12 @@ public:
     HRESULT STDMETHODCALLTYPE HandlePropertyChangedEvent(
         IUIAutomationElement* /*sender*/, PROPERTYID propertyId, VARIANT newValue) override {
         if (propertyId == UIA_NamePropertyId) {
-            BOOL posted = PostThreadMessageW(g_threadId, kWorkerNameEvent, 0, 0);
+            DWORD workerTid = g_threadId.load(std::memory_order_acquire);
+            BOOL posted = workerTid ? PostThreadMessageW(workerTid, kWorkerNameEvent, 0, 0) : FALSE;
             if (newValue.vt == VT_BSTR && newValue.bstrVal) {
-                LogLine(L"UIA Name event new=%ls handlerTid=%lu workerTid=%lu post=%d", newValue.bstrVal, GetCurrentThreadId(), g_threadId, posted);
+                LogLine(L"UIA Name event new=%ls handlerTid=%lu workerTid=%lu post=%d", newValue.bstrVal, GetCurrentThreadId(), workerTid, posted);
             } else {
-                LogLine(L"UIA Name event vt=%d handlerTid=%lu workerTid=%lu post=%d", newValue.vt, GetCurrentThreadId(), g_threadId, posted);
+                LogLine(L"UIA Name event vt=%d handlerTid=%lu workerTid=%lu post=%d", newValue.vt, GetCurrentThreadId(), workerTid, posted);
             }
         }
         return S_OK;
@@ -194,7 +195,7 @@ static bool TryAttach(IUIAutomation* uia, bool noisy) {
 
 static DWORD WINAPI WorkerThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    g_threadId = GetCurrentThreadId();
+    g_threadId.store(GetCurrentThreadId(), std::memory_order_release);
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     if (g_ready) SetEvent(g_ready);
@@ -382,7 +383,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     }
     CoUninitialize();
     LogLine(L"UIA: worker exit");
-    g_threadId = 0;
+    g_threadId.store(0, std::memory_order_release);
     return 0;
 }
 bool StartImeWatcher(HWND notifyWnd) {
@@ -400,26 +401,29 @@ bool StartImeWatcher(HWND notifyWnd) {
     WaitForSingleObject(g_ready, 2000);
     CloseHandle(g_ready);
     g_ready = nullptr;
-    LogLine(L"UIA: thread started tid=%lu", (unsigned long)g_threadId);
+    LogLine(L"UIA: thread started tid=%lu", (unsigned long)g_threadId.load(std::memory_order_acquire));
     return true;
 }
 
 void StopImeWatcher() {
     if (!g_thread) return;
-    if (g_threadId) PostThreadMessageW(g_threadId, kWorkerQuit, 0, 0);
+    DWORD tid = g_threadId.load(std::memory_order_acquire);
+    if (tid) PostThreadMessageW(tid, kWorkerQuit, 0, 0);
     DWORD w = WaitForSingleObject(g_thread, 2000);
     if (w == WAIT_TIMEOUT) LogLine(L"UIA: stop timeout");
     CloseHandle(g_thread);
     g_thread = nullptr;
-    g_threadId = 0;
+    g_threadId.store(0, std::memory_order_release);
 }
 
 void RequestImeReacquire() {
-    if (g_threadId) PostThreadMessageW(g_threadId, kWorkerReacquire, 0, 0);
+    DWORD tid = g_threadId.load(std::memory_order_acquire);
+    if (tid) PostThreadMessageW(tid, kWorkerReacquire, 0, 0);
 }
 
 void RequestImeRefresh() {
-    if (g_threadId) PostThreadMessageW(g_threadId, kWorkerRefreshNow, 0, 0);
+    DWORD tid = g_threadId.load(std::memory_order_acquire);
+    if (tid) PostThreadMessageW(tid, kWorkerRefreshNow, 0, 0);
 }
 
 void SetImePollingActive(bool active) {

@@ -27,4 +27,3 @@ std::wstring GetExecutableDir();
 std::wstring GetConfigFilePath();
 bool ParseColorString(const std::wstring& s, uint32_t& argb);
 bool LoadConfig(Config& cfg);
-bool SaveConfig(const Config& cfg);

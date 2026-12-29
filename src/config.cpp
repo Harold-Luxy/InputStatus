@@ -3,7 +3,6 @@
 
 #include <cerrno>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <vector>
@@ -12,8 +11,6 @@ struct RawEntry {
     std::wstring key;
     std::wstring raw;
 };
-
-static std::vector<RawEntry> g_entries;
 
 Config DefaultConfig() { return Config{}; }
 
@@ -219,19 +216,16 @@ bool LoadConfig(Config& cfg) {
     std::vector<RawEntry> entries;
     if (h == INVALID_HANDLE_VALUE) {
         if (GetLastError() == ERROR_FILE_NOT_FOUND) {
-            g_entries.clear();
             LogLine(L"config: not found, using defaults");
             return true;
         }
         LogLine(L"config: open failed err=%lu", GetLastError());
-        g_entries.clear();
         return false;
     }
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(h, &size) || size.QuadPart > 1024 * 1024) {
         CloseHandle(h);
         LogLine(L"config: bad size");
-        g_entries.clear();
         return false;
     }
     std::string bytes((size_t)size.QuadPart, '\0');
@@ -240,19 +234,22 @@ bool LoadConfig(Config& cfg) {
     CloseHandle(h);
     if (!ok || read != bytes.size()) {
         LogLine(L"config: read failed");
-        g_entries.clear();
         return false;
     }
     int wlen = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
-    if (wlen < 0) { g_entries.clear(); return false; }
-    std::wstring text((size_t)wlen, L'\0');
-    if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), &text[0], wlen);
-    if (!ParseConfigText(text, entries)) {
-        LogLine(L"config: parse failed");
-        g_entries.clear();
+    if (wlen <= 0) {
+        LogLine(L"config: UTF-8 decode failed");
         return false;
     }
-    g_entries = entries;
+    std::wstring text((size_t)wlen, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), &text[0], wlen) == 0) {
+        LogLine(L"config: UTF-8 decode failed");
+        return false;
+    }
+    if (!ParseConfigText(text, entries)) {
+        LogLine(L"config: parse failed");
+        return false;
+    }
 
     auto applyInt = [&](const wchar_t* key, int& dst, int lo, int hi) {
         if (const RawEntry* e = FindEntry(entries, key)) {
@@ -314,94 +311,5 @@ bool LoadConfig(Config& cfg) {
             cfg.backgroundColor, cfg.chineseColor, cfg.englishColor, cfg.upperCaseColor,
             cfg.shiftThresholdMs);
     LogLine(L"config: offsetCenter=%.1f,%.1f", cfg.overlayOffsetX, cfg.overlayOffsetY);
-    return true;
-}
-
-static std::wstring QuoteJsonString(const std::wstring& s) {
-    std::wstring out = L"\"";
-    for (wchar_t c : s) {
-        switch (c) {
-            case L'"': out += L"\\\""; break;
-            case L'\\': out += L"\\\\"; break;
-            case L'\n': out += L"\\n"; break;
-            case L'\r': out += L"\\r"; break;
-            case L'\t': out += L"\\t"; break;
-            default: out.push_back(c); break;
-        }
-    }
-    out.push_back(L'"');
-    return out;
-}
-
-static std::wstring FormatInt(int v) {
-    wchar_t b[32];
-    swprintf_s(b, L"%d", v);
-    return b;
-}
-
-static std::wstring FormatFloat(float v) {
-    wchar_t b[64];
-    swprintf_s(b, L"%.6g", (double)v);
-    return b;
-}
-
-static std::wstring FormatColor(uint32_t c) {
-    wchar_t b[16];
-    swprintf_s(b, L"\"#%08X\"", c);
-    return b;
-}
-
-static void Upsert(std::vector<RawEntry>& entries, const wchar_t* key, const std::wstring& raw) {
-    for (auto& e : entries) {
-        if (e.key == key) { e.raw = raw; return; }
-    }
-    entries.push_back({ key, raw });
-}
-
-bool SaveConfig(const Config& cfg) {
-    std::vector<RawEntry> entries = g_entries;
-    Upsert(entries, L"width", FormatInt(cfg.width));
-    Upsert(entries, L"height", FormatInt(cfg.height));
-    Upsert(entries, L"paddingX", FormatFloat(cfg.paddingX));
-    Upsert(entries, L"paddingY", FormatFloat(cfg.paddingY));
-    Upsert(entries, L"shiftThresholdMs", FormatInt(cfg.shiftThresholdMs));
-    Upsert(entries, L"cornerRadius", FormatFloat(cfg.cornerRadius));
-    Upsert(entries, L"fontSize", FormatFloat(cfg.fontSize));
-    Upsert(entries, L"fontFace", QuoteJsonString(cfg.fontFace));
-    Upsert(entries, L"backgroundColor", FormatColor(cfg.backgroundColor));
-    Upsert(entries, L"chineseColor", FormatColor(cfg.chineseColor));
-    Upsert(entries, L"englishColor", FormatColor(cfg.englishColor));
-    Upsert(entries, L"upperCaseColor", FormatColor(cfg.upperCaseColor));
-    Upsert(entries, L"overlayOffsetX", FormatFloat(cfg.overlayOffsetX));
-    Upsert(entries, L"overlayOffsetY", FormatFloat(cfg.overlayOffsetY));
-
-    std::wstring text = L"{\n";
-    for (size_t i = 0; i < entries.size(); ++i) {
-        text += L"  " + QuoteJsonString(entries[i].key) + L": " + entries[i].raw;
-        if (i + 1 < entries.size()) text += L",";
-        text += L"\n";
-    }
-    text += L"}\n";
-
-    int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
-    std::string utf8((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &utf8[0], n, nullptr, nullptr);
-
-    std::wstring path = GetConfigFilePath();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        LogLine(L"config: save open failed err=%lu", GetLastError());
-        return false;
-    }
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
-    CloseHandle(h);
-    if (!ok || written != utf8.size()) {
-        LogLine(L"config: save write failed");
-        return false;
-    }
-    g_entries = entries;
-    LogLine(L"config: saved");
     return true;
 }

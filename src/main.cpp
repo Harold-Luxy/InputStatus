@@ -15,12 +15,11 @@
 #include "log.h"
 #include "render.h"
 #include "shift_predict.h"
-
-#define INPUTSTATUS_VERSION L"0.2.27"
+#include "inputstatus_version_generated.h"
 
 static const wchar_t* kHostClass = L"InputStatusHost";
 static const wchar_t* kOverlayClass = L"InputStatusOverlay";
-static const wchar_t* kMutexName = L"Local\\InputStatus-v0.2.27_SingleInstance";
+static const wchar_t* kMutexName = L"Local\\InputStatus_SingleInstance";
 static const int kAppIconId = 101;
 
 static const UINT WM_APP_TRAY = WM_APP + 20;
@@ -34,6 +33,7 @@ static const ULONGLONG kImePredictTimeoutMs = 300;
 static const int kCmdOverlayDurationBase = 1100;
 static const int kCmdReload = 1010;
 static const int kCmdExit = 1011;
+static const int kCmdAutostart = 1012;
 
 struct OverlayDurationChoice {
     const wchar_t* label;
@@ -50,6 +50,8 @@ static const OverlayDurationChoice kOverlayDurations[] = {
 static const int kOverlayDurationCount = (int)(sizeof(kOverlayDurations) / sizeof(kOverlayDurations[0]));
 static const wchar_t* kOverlaySettingsRegPath = L"Software\\InputStatus";
 static const wchar_t* kOverlayDurationRegValue = L"OverlayDurationMs";
+static const wchar_t* kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kRunValueName = L"InputStatus";
 
 static HINSTANCE g_hInst = nullptr;
 static HWND g_host = nullptr;
@@ -75,6 +77,9 @@ static int g_overlayDurationMs = 0;          // 0 = permanent, otherwise millise
 static ULONGLONG g_overlayDeadlineTick = 0;  // timed display deadline (GetTickCount64)
 static GlyphKind g_prevGlyph = GlyphKind::None;
 static bool g_prevIBeam = false;
+static HCURSOR g_ibeamCursor = nullptr;
+static HMONITOR g_dpiCacheMonitor = nullptr;
+static float g_dpiCacheScale = 0.0f;
 
 static void UpdateOverlay(bool force);
 
@@ -131,6 +136,114 @@ static void SaveOverlayDurationMs(int ms) {
     }
 }
 
+static bool ReadAutostartCommand(std::wstring& command) {
+    command.clear();
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG r = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &bytes);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes <= sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0) {
+        RegCloseKey(key);
+        return false;
+    }
+    std::wstring value(bytes / sizeof(wchar_t), L'\0');
+    r = RegQueryValueExW(key, kRunValueName, nullptr, &type, (LPBYTE)&value[0], &bytes);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS) return false;
+    size_t nul = value.find(L'\0');
+    if (nul != std::wstring::npos) value.resize(nul);
+    if (value.empty()) return false;
+    command = std::move(value);
+    return true;
+}
+
+static bool BuildAutostartCommand(std::wstring& command, std::wstring& error) {
+    command.clear();
+    error.clear();
+    wchar_t exePath[32768] = {};
+    DWORD exeLen = GetModuleFileNameW(nullptr, exePath, _countof(exePath));
+    if (exeLen == 0 || exeLen >= _countof(exePath)) {
+        error = L"无法获取当前 exe 路径";
+        return false;
+    }
+    command = L"\"" + std::wstring(exePath, exeLen) + L"\"";
+    // run.cmd starts the exe with its project config selected by environment
+    // variable. Carry that same path into the Run command so direct startup
+    // uses the user's configuration even though run.cmd is not invoked.
+    wchar_t configPath[32768] = {};
+    DWORD configLen = GetEnvironmentVariableW(L"INPUTSTATUS_CONFIG", configPath, _countof(configPath));
+    if (configLen > 0 && configLen < _countof(configPath)) {
+        command += L" --config \"" + std::wstring(configPath, configLen) + L"\"";
+    }
+    return true;
+}
+
+static bool IsAutostartEnabled() {
+    std::wstring stored;
+    if (!ReadAutostartCommand(stored)) return false;
+    std::wstring expected;
+    std::wstring error;
+    if (!BuildAutostartCommand(expected, error)) return false;
+    return _wcsicmp(stored.c_str(), expected.c_str()) == 0;
+}
+
+static bool SetAutostart(bool enable, std::wstring& error) {
+    error.clear();
+    if (enable) {
+        std::wstring command;
+        if (!BuildAutostartCommand(command, error)) return false;
+        HKEY key = nullptr;
+        LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0,
+                                 KEY_SET_VALUE, nullptr, &key, nullptr);
+        if (r != ERROR_SUCCESS) {
+            error = L"无法打开开机启动注册表键（错误 " + std::to_wstring(r) + L"）";
+            return false;
+        }
+        r = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                           (const BYTE*)command.c_str(),
+                           (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+        if (r != ERROR_SUCCESS) {
+            error = L"写入开机启动注册表失败（错误 " + std::to_wstring(r) + L"）";
+            return false;
+        }
+        LogLine(L"autostart enabled: %ls", command.c_str());
+        return true;
+    }
+    HKEY key = nullptr;
+    LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        LogLine(L"autostart disabled (Run key absent)");
+        return true;
+    }
+    if (r != ERROR_SUCCESS) {
+        error = L"无法打开开机启动注册表键（错误 " + std::to_wstring(r) + L"）";
+        return false;
+    }
+    r = RegDeleteValueW(key, kRunValueName);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) {
+        error = L"删除开机启动注册表项失败（错误 " + std::to_wstring(r) + L"）";
+        return false;
+    }
+    LogLine(L"autostart disabled");
+    return true;
+}
+
+static void ToggleAutostart() {
+    bool enable = !IsAutostartEnabled();
+    std::wstring error;
+    if (!SetAutostart(enable, error)) {
+        LogLine(L"autostart toggle failed: %ls", error.c_str());
+        std::wstring message = L"设置开机自动启动失败：\n" + error;
+        MessageBoxW(g_host, message.c_str(), L"InputStatus", MB_OK | MB_ICONWARNING);
+    }
+}
+
 static void ClampWindowToMonitor(HMONITOR mon, int& x, int& y, int w, int h) {
     if (!mon) return;
     MONITORINFO mi{};
@@ -152,19 +265,34 @@ static void ClampWindowToMonitor(HMONITOR mon, int& x, int& y, int w, int h) {
 }
 
 static float DpiScaleForMonitor(HMONITOR mon) {
-    UINT dpiX = 96, dpiY = 96;
-    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX != 0) {
-        return (float)dpiX / 96.0f;
+    if (mon && mon == g_dpiCacheMonitor && g_dpiCacheScale > 0.0f) {
+        return g_dpiCacheScale;
     }
-    UINT dpi = GetDpiForSystem();
-    if (dpi == 0) dpi = 96;
-    return (float)dpi / 96.0f;
+    UINT dpiX = 96, dpiY = 96;
+    float scale;
+    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX != 0) {
+        scale = (float)dpiX / 96.0f;
+    } else {
+        UINT dpi = GetDpiForSystem();
+        if (dpi == 0) dpi = 96;
+        scale = (float)dpi / 96.0f;
+    }
+    if (mon) {
+        g_dpiCacheMonitor = mon;
+        g_dpiCacheScale = scale;
+    }
+    return scale;
+}
+
+static void InvalidateDpiScaleCache() {
+    g_dpiCacheMonitor = nullptr;
+    g_dpiCacheScale = 0.0f;
 }
 
 static bool IsIBeamCursorHandle(HCURSOR hCursor) {
     if (!hCursor) return false;
-    HCURSOR ibeam = LoadCursorW(nullptr, IDC_IBEAM);
-    return ibeam != nullptr && hCursor == ibeam;
+    if (!g_ibeamCursor) g_ibeamCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    return g_ibeamCursor != nullptr && hCursor == g_ibeamCursor;
 }
 
 static bool QueryCursorState(POINT& pt, bool& isIBeam) {
@@ -194,14 +322,34 @@ static bool IsShiftKey(USHORT vk) {
     return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
 }
 
+static void MarkShiftMouseChord() {
+    if (g_shiftPredict.OnChordActivity()) LogLine(L"Shift chord: mouse button down");
+}
+
 static void PollShiftChordMouse() {
     if (!g_shiftPhysDown || g_shiftPredict.chordDirty()) return;
     static const int buttons[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
     for (int b : buttons) {
         if (GetAsyncKeyState(b) & 0x8000) {
-            if (g_shiftPredict.OnChordActivity()) LogLine(L"Shift chord: mouse button down");
+            MarkShiftMouseChord();
             return;
         }
+    }
+}
+
+// Registering mouse Raw Input only while Shift is physically down catches
+// button clicks shorter than the 30 ms polling interval without paying
+// WM_INPUT mouse-move traffic for the rest of the session. PollShiftChordMouse
+// remains as a fallback if registration fails.
+static void SetShiftMouseRawInput(bool enable) {
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02;
+    rid.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    rid.hwndTarget = enable ? g_host : nullptr;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+        LogLine(L"RegisterRawInputDevices(mouse) enable=%d failed err=%lu",
+                enable ? 1 : 0, GetLastError());
     }
 }
 
@@ -380,6 +528,7 @@ static void RefreshModifiers() {
         if (!shift && wasDown) {
             PollShiftChordMouse();
             TryPredictImeOnShiftRelease();
+            SetShiftMouseRawInput(false);
         }
         g_shiftPhysDown = shift;
         if (shift) {
@@ -393,6 +542,7 @@ static void RefreshModifiers() {
                 LogLine(L"Shift chord: another modifier already down");
             }
             PollShiftChordMouse();
+            SetShiftMouseRawInput(true);
         }
         LogLine(L"Shift physical=%d", shift ? 1 : 0);
         OnShiftPhysicalChanged(shift);
@@ -413,6 +563,18 @@ static void HandleRawInput(LPARAM lParam) {
     UINT size = sizeof(raw);
     if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1)
         return;
+    if (raw.header.dwType == RIM_TYPEMOUSE) {
+        if (g_shiftPhysDown) {
+            static const USHORT buttonDownMask =
+                RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+                RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN |
+                RI_MOUSE_BUTTON_5_DOWN;
+            if ((raw.data.mouse.usButtonFlags & buttonDownMask) != 0) {
+                MarkShiftMouseChord();
+            }
+        }
+        return;
+    }
     if (raw.header.dwType != RIM_TYPEKEYBOARD) return;
     USHORT vk = raw.data.keyboard.VKey;
     bool down = (raw.data.keyboard.Flags & RI_KEY_BREAK) == 0;
@@ -461,8 +623,15 @@ static void AddTrayIcon() {
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = g_trayIcon;
     wcscpy_s(nid.szTip, L"InputStatus v" INPUTSTATUS_VERSION);
-    if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
+    if (!ok) {
+        DWORD addErr = GetLastError();
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if (!ok) {
+            LogLine(L"tray icon add failed err=%lu", addErr);
+            g_trayAdded = false;
+            return;
+        }
     }
     g_trayAdded = true;
     LogLine(L"tray icon added");
@@ -498,6 +667,8 @@ static void ShowTrayMenu() {
         AppendMenuW(durationMenu, flags, kCmdOverlayDurationBase + i, kOverlayDurations[i].label);
     }
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)durationMenu, L"悬浮窗持续时间");
+    UINT autostartFlags = MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0);
+    AppendMenuW(menu, autostartFlags, kCmdAutostart, L"开机自动启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdReload, L"重新加载配置");
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
@@ -517,6 +688,9 @@ static void ShowTrayMenu() {
         return;
     }
     switch (cmd) {
+        case kCmdAutostart:
+            ToggleAutostart();
+            break;
         case kCmdReload:
             ReloadConfigAndApply();
             break;
@@ -544,6 +718,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return MA_NOACTIVATE;
         case WM_DPICHANGED: {
             LogLine(L"DPI changed dpi=%u", (unsigned)HIWORD(wParam));
+            InvalidateDpiScaleCache();
             return 0;
         }
         case WM_ERASEBKGND:
@@ -632,7 +807,12 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         case WM_DISPLAYCHANGE:
+            InvalidateDpiScaleCache();
             UpdateOverlay(true);
+            return 0;
+        case WM_SETTINGCHANGE:
+            g_ibeamCursor = nullptr;
+            InvalidateDpiScaleCache();
             return 0;
         case WM_CLOSE:
             DestroyWindow(hwnd);
@@ -646,7 +826,23 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static void ApplyCommandLineConfigOverride() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--config") == 0 && i + 1 < argc && argv[i + 1][0] != L'\0') {
+            SetEnvironmentVariableW(L"INPUTSTATUS_CONFIG", argv[i + 1]);
+            ++i;
+        } else if (wcsncmp(argv[i], L"--config=", 9) == 0 && argv[i][9] != L'\0') {
+            SetEnvironmentVariableW(L"INPUTSTATUS_CONFIG", argv[i] + 9);
+        }
+    }
+    LocalFree(argv);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    ApplyCommandLineConfigOverride();
     using SetDpiCtxFn = BOOL (WINAPI*)(DPI_AWARENESS_CONTEXT);
     SetDpiCtxFn setDpi = (SetDpiCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"),
                                                      "SetProcessDpiAwarenessContext");
@@ -672,6 +868,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LoadConfig(g_cfg);
     g_overlayDurationMs = LoadOverlayDurationMs();
     LogLine(L"overlay duration loaded=%d ms", g_overlayDurationMs);
+    LogLine(L"autostart enabled=%d", IsAutostartEnabled() ? 1 : 0);
 
     g_hInst = hInst;
 
@@ -734,6 +931,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     StopImeWatcher();
     RemoveTrayIcon();
+    SetShiftMouseRawInput(false);
     if (g_layerBitmap) {
         DeleteObject(g_layerBitmap);
         g_layerBitmap = nullptr;
@@ -746,7 +944,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LogLine(L"=== InputStatus v" INPUTSTATUS_VERSION L" exit ===");
     LogClose();
     if (mutex) {
-        ReleaseMutex(mutex);
         CloseHandle(mutex);
     }
     return 0;
