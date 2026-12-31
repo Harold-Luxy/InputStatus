@@ -637,25 +637,65 @@ static void AddTrayIcon() {
     LogLine(L"tray icon added");
 }
 
+static bool CreateOverlayWindow() {
+    if (g_overlay) return true;
+    if (!g_hInst) {
+        LogLine(L"CreateWindow overlay failed: no instance");
+        return false;
+    }
+    g_overlay = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        kOverlayClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_hInst, nullptr);
+    if (!g_overlay) {
+        LogLine(L"CreateWindow overlay failed err=%lu", GetLastError());
+        return false;
+    }
+    return true;
+}
+
+static void CloseOverlayWindow() {
+    if (g_overlay && IsWindow(g_overlay)) DestroyWindow(g_overlay);
+    g_overlay = nullptr;
+    if (g_layerBitmap) {
+        DeleteObject(g_layerBitmap);
+        g_layerBitmap = nullptr;
+    }
+    g_visible = false;
+    g_renderGlyph = GlyphKind::None;
+    g_renderScale = 0.0f;
+    g_winX = g_winY = g_winW = g_winH = 0;
+    g_prevGlyph = GlyphKind::None;
+    g_prevIBeam = false;
+    g_overlayDeadlineTick = 0;
+}
+
 static void ReloadConfigAndApply() {
     Config nc = DefaultConfig();
     if (!LoadConfig(nc)) {
-        LogLine(L"reload config failed; keeping current config");
+        LogLine(L"reload: config load failed; keeping current state");
         return;
     }
     g_cfg = nc;
+
+    // Soft-restart the overlay and IME watcher so this also clears stale UIA
+    // targets and prediction state, without closing the tray application.
+    StopImeWatcher();
+    SetImePollingActive(false);
+    CloseOverlayWindow();
     KillTimer(g_host, kShiftTimerId);
-    if (g_shiftPhysDown) {
-        if (g_cfg.shiftThresholdMs <= 0) {
-            g_shiftLongHeld = true;
-        } else {
-            g_shiftLongHeld = false;
-            SetTimer(g_host, kShiftTimerId, (UINT)g_cfg.shiftThresholdMs, nullptr);
-        }
-    }
+    KillTimer(g_host, kCapsTimerId);
+    KillTimer(g_host, kImePredictTimerId);
+    g_shiftPredict = ShiftPrediction();
+    g_capsOn = false;
+    g_shiftPhysDown = false;
+    g_shiftLongHeld = false;
+
+    CreateOverlayWindow();
+    StartImeWatcher(g_host);
+    RefreshCaps();
     RefreshModifiers();
     UpdateOverlay(true);
-    LogLine(L"config reloaded and applied");
+    LogLine(L"config reloaded and overlay restarted");
 }
 
 static void ShowTrayMenu() {
@@ -670,7 +710,7 @@ static void ShowTrayMenu() {
     UINT autostartFlags = MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0);
     AppendMenuW(menu, autostartFlags, kCmdAutostart, L"开机自动启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdReload, L"重新加载配置");
+    AppendMenuW(menu, MF_STRING, kCmdReload, L"重新加载");
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
     POINT pt{};
     GetCursorPos(&pt);
@@ -908,12 +948,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (mutex) CloseHandle(mutex);
         return 1;
     }
-    g_overlay = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-        kOverlayClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
-    if (!g_overlay) {
-        LogLine(L"CreateWindow overlay failed err=%lu", GetLastError());
-    }
+    CreateOverlayWindow();
 
     AddTrayIcon();
     RegisterRawInput();
@@ -932,11 +967,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     StopImeWatcher();
     RemoveTrayIcon();
     SetShiftMouseRawInput(false);
-    if (g_layerBitmap) {
-        DeleteObject(g_layerBitmap);
-        g_layerBitmap = nullptr;
-    }
-    if (g_overlay && IsWindow(g_overlay)) DestroyWindow(g_overlay);
+    CloseOverlayWindow();
     if (g_host && IsWindow(g_host)) DestroyWindow(g_host);
     if (g_iconSmallOwned && g_iconSmall) DestroyIcon(g_iconSmall);
     if (g_iconBigOwned && g_iconBig) DestroyIcon(g_iconBig);
